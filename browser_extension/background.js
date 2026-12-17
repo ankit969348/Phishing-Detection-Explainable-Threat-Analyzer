@@ -3,8 +3,8 @@ const scannedTabUrls = new Map();
 const lastAlertByTab = new Map();
 
 async function getApiBase() {
-  const data = await chrome.storage.local.get(["apiBase"]);
-  return (data.apiBase || DEFAULT_API_BASE).replace(/\/$/, "");
+  const data = await chrome.storage.local.get(["apiBase", "apiEndpoint"]);
+  return (data.apiBase || data.apiEndpoint || DEFAULT_API_BASE).replace(/\/+$/, "");
 }
 
 function isTrustedDomain(rawUrl) {
@@ -17,7 +17,9 @@ function isTrustedDomain(rawUrl) {
       "gemini.google.com",
       "github.com",
       "wikipedia.org",
-      "mozilla.org"
+      "mozilla.org",
+      "web.whatsapp.com",
+      "phishing-detection-explainable-thre.vercel.app"
     ];
     return trusted.some(d => host === d || host.endsWith("." + d));
   } catch {
@@ -40,8 +42,8 @@ function normalizeScanResponse(raw) {
   ];
 
   return {
-    label: chosen.label || "legitimate",
-    risk_score: chosen.risk_score ?? 0,
+    label: (chosen.label || "legitimate").toLowerCase(),
+    risk_score: Math.round(chosen.risk_score ?? 0),
     red_flags: [...new Set(combinedFlags)]
   };
 }
@@ -77,7 +79,7 @@ function updateBadgeAndNotify(tabId, result, contextLabel) {
     chrome.notifications.create({
       type: "basic",
       iconUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
-      title: isHigh ? "🚨 ThreatLens: Phishing Alert!" : "⚠️ ThreatLens: Suspicious Activity",
+      title: isHigh ? "🚨 ThreatLens: Phishing Alert!" : "⚠ ThreatLens: Suspicious Activity",
       message: `${contextLabel} flagged as ${label.toUpperCase()} (Risk Score: ${score}/100).`,
       priority: 2
     });
@@ -107,7 +109,6 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   const prevUrl = scannedTabUrls.get(tabId);
   if (prevUrl === currentUrl && changeInfo.status !== "complete") return;
 
-  // If URL hasn't changed and a content threat was already found on this tab, keep it!
   const existing = await chrome.storage.local.get([`tab_${tabId}`]);
   const prevInfo = existing[`tab_${tabId}`];
   if (prevInfo && prevInfo.url === currentUrl && prevInfo.source !== "Verified Domain" && prevInfo.source !== "URL Guard") {
@@ -158,60 +159,52 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
   }
-});
 
-// --- System Toast Notification for High-Risk / Suspicious Tabs ---
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  if (changeInfo.status !== "loading" || !tab.url || !tab.url.startsWith("http")) return;
-  try {
-    const host = new URL(tab.url).hostname;
-    if (["google.com", "www.google.com", "github.com", "web.whatsapp.com", "phishing-detection-explainable-thre.vercel.app"].includes(host)) return;
-
-    const stored = await chrome.storage.local.get(["apiEndpoint"]);
-    const base = (stored.apiEndpoint || "https://threatlens-backend-fzz3.onrender.com/api").replace(/\/+$/, "");
-    const res = await fetch(`${base}/scan/`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: tab.url })
-    });
-    if (!res.ok) return;
-    const data = await res.json();
-    const score = Math.round(data.risk_score || 0);
-    const label = (data.label || "legitimate").toLowerCase();
-
-    if (label === "phishing" || label === "suspicious" || score >= 40) {
-      const reasons = (data.red_flags || []).slice(0, 2).join(" • ") || "Suspicious URL indicators detected";
-      chrome.notifications.create(`tl-alert-${tabId}-${Date.now()}`, {
-        type: "basic",
-        iconUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
-        title: `ThreatLens: ${label.toUpperCase()} (${score}/100)`,
-        message: reasons
-      });
-    }
-  } catch (_) {}
-});
-
-// --- Relay URL Scan Requests from Content Scripts (Bypasses WhatsApp/Webmail CSP) ---
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg && msg.type === "THREATLENS_SCAN_URL" && msg.url) {
+    if (isTrustedDomain(msg.url)) {
+      sendResponse({ score: 0, label: "legitimate", reasons: [] });
+      return true;
+    }
+    scanPayload({ url: msg.url, text: "" })
+      .then((result) => {
+        sendResponse({
+          score: result.risk_score,
+          label: result.label,
+          reasons: (result.red_flags || []).slice(0, 3)
+        });
+      })
+      .catch(() => sendResponse(null));
+    return true;
+  }
+
+  if (msg && msg.type === "THREATLENS_REPORT_PHISHING" && msg.url) {
     (async () => {
       try {
-        const stored = await chrome.storage.local.get(["apiEndpoint"]);
-        const base = (stored.apiEndpoint || "https://threatlens-backend-fzz3.onrender.com/api").replace(/\/+$/, "");
-        const res = await fetch(`${base}/scan/`, {
+        const apiBase = await getApiBase();
+        const res = await fetch(`${apiBase}/reports/phishing/`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url: msg.url })
+          body: JSON.stringify({
+            scan_type: "url",
+            input_value: msg.url,
+            target_url: msg.url,
+            verdict: msg.label || "phishing",
+            label: msg.label || "phishing",
+            risk_score: msg.score || 0,
+            red_flags: msg.reasons || [],
+            source: "browser_extension",
+            reporter_email: "extension-user@threatlens.local",
+            notes: "Reported directly from ThreatLens browser extension hover tooltip."
+          })
         });
-        if (!res.ok) { sendResponse(null); return; }
-        const data = await res.json();
-        sendResponse({
-          score: Math.round(data.risk_score || 0),
-          label: (data.label || "legitimate").toLowerCase(),
-          reasons: (data.red_flags || []).slice(0, 3)
-        });
-      } catch {
-        sendResponse(null);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          sendResponse({ ok: false, error: data.detail || data.error || `HTTP ${res.status}` });
+          return;
+        }
+        sendResponse({ ok: true, report_code: data.report_code || "SENT" });
+      } catch (err) {
+        sendResponse({ ok: false, error: err.message });
       }
     })();
     return true;
