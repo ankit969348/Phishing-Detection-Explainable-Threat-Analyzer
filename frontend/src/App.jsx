@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
   Activity, AlertTriangle, ArrowLeft, ArrowUpRight, BarChart3, Bell,
-  Check, CheckCircle2, ChevronRight, Clock3, Eye, FileText, Globe,
+  Check, CheckCircle2, ChevronRight, Clock3, Download, Eye, FileText, Flag, Globe,
   LayoutDashboard, LoaderCircle, Lock, LogOut, Mail, Menu, Search,
   Shield, ShieldAlert, ShieldCheck, Sparkles, Trash2, X
 } from 'lucide-react'
@@ -105,6 +105,17 @@ function App() {
   const [selectedReport, setSelectedReport] = useState(null)
 
   const [history, setHistory] = useState([])
+  const [reportStates, setReportStates] = useState({})
+  const [guestReportModal, setGuestReportModal] = useState(null)
+  const [guestReportEmail, setGuestReportEmail] = useState('')
+  const [guestReportError, setGuestReportError] = useState('')
+  const [adminReports, setAdminReports] = useState([])
+  const [adminReportsLoading, setAdminReportsLoading] = useState(false)
+  const [selectedAdminReport, setSelectedAdminReport] = useState(null)
+  const [adminReviewStatus, setAdminReviewStatus] = useState('pending')
+  const [adminReviewNotes, setAdminReviewNotes] = useState('')
+  const [adminReviewSaving, setAdminReviewSaving] = useState(false)
+  const [adminReviewMsg, setAdminReviewMsg] = useState('')
   const [authPrompt, setAuthPrompt] = useState('')
   const [showNotifications, setShowNotifications] = useState(false)
   const [legalModal, setLegalModal] = useState('') // 'terms' | 'privacy' | 'security' | ''
@@ -173,9 +184,28 @@ function App() {
     }
   }
 
+  const fetchAdminReports = async (authToken) => {
+    if (!authToken) return
+    setAdminReportsLoading(true)
+    try {
+      const res = await fetch(`${API_BASE_URL}/reports/phishing/`, {
+        headers: { Authorization: `Token ${authToken}` }
+      })
+      if (res.ok) {
+        const items = await res.json()
+        setAdminReports(Array.isArray(items) ? items : [])
+      }
+    } catch (err) {
+      console.error('Failed to load admin reports:', err)
+    } finally {
+      setAdminReportsLoading(false)
+    }
+  }
+
   useEffect(() => {
     if (!token) {
       setUser(null)
+      setAdminReports([])
       return
     }
     const expiry = Number(localStorage.getItem('threatlens-session-expiry') || '0')
@@ -208,6 +238,9 @@ function App() {
           localStorage.setItem('threatlens-user', JSON.stringify(data))
           setShowAuth(false)
           fetchDbHistory(token)
+          if (data.is_staff || data.is_superuser) {
+            fetchAdminReports(token)
+          }
         }
       } catch {
         // Keep cached session active if backend is waking up from cold start
@@ -359,6 +392,8 @@ function App() {
       setUser(null)
       setShowAuth(true)
       setHistory([])
+      setAdminReports([])
+      setSelectedAdminReport(null)
       setResult(null)
       setSelectedReport(null)
       setPage('Overview')
@@ -434,16 +469,21 @@ function App() {
         console.error(err)
       }
       setHistory([])
+      setAdminReports([])
+      setSelectedAdminReport(null)
       setResult(null)
       setSelectedReport(null)
     }
   }
+
+  const isAdmin = Boolean(user && (user.is_staff || user.is_superuser))
 
   const navItems = [
     { name: 'Overview', short: 'Home', icon: LayoutDashboard },
     { name: 'Scanner', short: 'Scan', icon: Search },
     { name: 'Scan History', short: 'History', icon: Clock3 },
     { name: 'Reports', short: 'Reports', icon: FileText },
+    ...(isAdmin ? [{ name: 'Admin Reports', short: 'Admin', icon: Flag }] : []),
     { name: 'About Project', short: 'About', icon: Shield }
   ]
 
@@ -453,154 +493,373 @@ function App() {
       setMobileMenu(false)
       return
     }
+    if (name === 'Admin Reports' && !isAdmin) {
+      return
+    }
     setPage(name)
     if (name !== 'Reports') setSelectedReport(null)
+    if (name !== 'Admin Reports') setSelectedAdminReport(null)
+    if (name === 'Admin Reports' && token) fetchAdminReports(token)
     setMobileMenu(false)
     setError('')
   }
 
   const formatDate = (value) => new Date(value).toLocaleString()
 
-  const renderFinding = (scan, title) => (
-    <div className="finding-card" key={title}>
-      <div className="finding-heading">
-        <div>
-          <span className="eyebrow">{title} ANALYSIS</span>
-          <h3>{title === 'Email' ? 'Email threat assessment' : 'URL threat assessment'}</h3>
+  const downloadSentPdf = async (reportId, reportCode, filename) => {
+    try {
+      const res = await fetch(
+        `${API_BASE_URL}/reports/phishing/${reportId}/pdf/?code=${encodeURIComponent(reportCode || '')}`,
+        {
+          headers: token ? { Authorization: `Token ${token}` } : {}
+        }
+      )
+      if (!res.ok) {
+        throw new Error('Could not download PDF report.')
+      }
+      const blob = await res.blob()
+      const url = window.URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = filename || `ThreatLens_Report_${reportCode || reportId}.pdf`
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      window.URL.revokeObjectURL(url)
+    } catch (err) {
+      setError(err.message || 'Failed to download PDF report.')
+    }
+  }
+
+  const handleReportPhishing = async (record, scan, channelKey, isStandaloneReport = false, guestEmail = '') => {
+    const verdict = (scan?.label || '').toLowerCase()
+    if (!['phishing', 'suspicious'].includes(verdict)) return false
+
+    const trimmedGuestEmail = guestEmail.trim().toLowerCase()
+    if (!user && !trimmedGuestEmail) {
+      setGuestReportError('')
+      setGuestReportModal({ record, scan, channelKey, isStandaloneReport })
+      return false
+    }
+
+    const reportKey = `${record.id}:${channelKey}`
+    setReportStates(prev => ({
+      ...prev,
+      [reportKey]: { loading: true, error: '', data: prev[reportKey]?.data || null }
+    }))
+
+    const redFlags = Array.isArray(scan.red_flags) ? scan.red_flags : []
+    const explanations = redFlags.map(flag => explainFlag(flag))
+
+    let timezone = ''
+    try {
+      timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || ''
+    } catch {
+      timezone = ''
+    }
+
+    const payload = {
+      scan_record_id: record.id,
+      target_type: record.type,
+      reported_channel: channelKey,
+      verdict,
+      risk_score: Number(scan.risk_score ?? 0),
+      scanned_url: record.urlPreview || '',
+      email_content: record.emailPreview || '',
+      domain: scan.domain || scan.sender_domain || '',
+      domain_creation_date: scan.domain_creation_date || '',
+      domain_age_days: typeof scan.domain_age_days === 'number' ? scan.domain_age_days : null,
+      red_flags: redFlags,
+      explanations,
+      scan_payload: record.result || {},
+      ...(!user ? { reporter_email: trimmedGuestEmail } : {}),
+      client_info: {
+        user_agent: navigator.userAgent,
+        timezone,
+        page_url: window.location.href,
+        scan_timestamp: record.timestamp,
+        reported_from: isStandaloneReport ? 'Reports Archive' : 'Security Scanner'
+      }
+    }
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/reports/phishing/`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Token ${token}` } : {})
+        },
+        body: JSON.stringify(payload)
+      })
+      const data = await response.json()
+      if (!response.ok) {
+        throw new Error(data.error || 'Could not submit phishing report.')
+      }
+      setReportStates(prev => ({
+        ...prev,
+        [reportKey]: { loading: false, error: '', data }
+      }))
+      if (isAdmin && token) {
+        fetchAdminReports(token)
+      }
+      return true
+    } catch (err) {
+      setReportStates(prev => ({
+        ...prev,
+        [reportKey]: { loading: false, error: err.message || 'Failed to report phishing.', data: null }
+      }))
+      return false
+    }
+  }
+
+  const handleGuestReportSubmit = async (event) => {
+    event.preventDefault()
+    if (!guestReportModal) return
+    const trimmed = guestReportEmail.trim().toLowerCase()
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+      setGuestReportError('Please enter a valid email address.')
+      return
+    }
+    setGuestReportError('')
+    const { record, scan, channelKey, isStandaloneReport } = guestReportModal
+    const ok = await handleReportPhishing(record, scan, channelKey, isStandaloneReport, trimmed)
+    if (ok) {
+      setGuestReportModal(null)
+    } else {
+      const reportKey = `${record.id}:${channelKey}`
+      setReportStates(prev => {
+        if (prev[reportKey]?.error) setGuestReportError(prev[reportKey].error)
+        return prev
+      })
+    }
+  }
+
+  const handleSaveAdminReview = async (reportId) => {
+    if (!token || !isAdmin) return
+    setAdminReviewSaving(true)
+    setAdminReviewMsg('')
+    try {
+      const res = await fetch(`${API_BASE_URL}/reports/phishing/${reportId}/`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Token ${token}`
+        },
+        body: JSON.stringify({
+          status: adminReviewStatus,
+          admin_notes: adminReviewNotes
+        })
+      })
+      const updated = await res.json()
+      if (!res.ok) throw new Error(updated.error || 'Failed to update report status.')
+      setSelectedAdminReport(updated)
+      setAdminReports(prev => prev.map(item => (item.id === updated.id ? updated : item)))
+      setAdminReviewMsg('Review status updated.')
+    } catch (err) {
+      setAdminReviewMsg(err.message)
+    } finally {
+      setAdminReviewSaving(false)
+    }
+  }
+
+  const renderFinding = (scan, title, record, isStandaloneReport = false) => {
+    const channelKey = title.toLowerCase()
+    const verdict = (scan.label || '').toLowerCase()
+    const isThreat = verdict === 'phishing' || verdict === 'suspicious'
+    const reportKey = `${record.id}:${channelKey}`
+    const reportState = reportStates[reportKey] || { loading: false, error: '', data: null }
+
+    return (
+      <div className="finding-card" key={title}>
+        <div className="finding-heading">
+          <div>
+            <span className="eyebrow">{title} ANALYSIS</span>
+            <h3>{title === 'Email' ? 'Email threat assessment' : 'URL threat assessment'}</h3>
+          </div>
+          <span className={`status-pill ${riskColor(scan.label)}`}>
+            {scan.label || 'Unknown'}
+          </span>
         </div>
-        <span className={`status-pill ${riskColor(scan.label)}`}>
-          {scan.label || 'Unknown'}
-        </span>
-      </div>
-      <div className="risk-row">
-        <div>
-          <span className="muted">Risk score</span>
-          <div className="risk-number">{Number(scan.risk_score ?? 0).toFixed(1)}<small>/100</small></div>
+        <div className="risk-row">
+          <div>
+            <span className="muted">Risk score</span>
+            <div className="risk-number">{Number(scan.risk_score ?? 0).toFixed(1)}<small>/100</small></div>
+          </div>
+          <div className="risk-meter">
+            <div
+              className={`risk-meter-fill ${riskColor(scan.label)}`}
+              style={{ width: `${Math.max(0, Math.min(100, Number(scan.risk_score) || 0))}%` }}
+            />
+          </div>
         </div>
-        <div className="risk-meter">
+
+        {(scan.domain || scan.sender_domain || scan.domain_creation_date) && (
           <div
-            className={`risk-meter-fill ${riskColor(scan.label)}`}
-            style={{ width: `${Math.max(0, Math.min(100, Number(scan.risk_score) || 0))}%` }}
-          />
-        </div>
-      </div>
-
-      {(scan.domain || scan.sender_domain || scan.domain_creation_date) && (
-        <div
-          className="domain-intel-box"
-          style={{
-            marginTop: '14px',
-            marginBottom: '14px',
-            padding: '12px 16px',
-            borderRadius: '10px',
-            background: 'rgba(15, 23, 42, 0.65)',
-            border: '1px solid rgba(148, 163, 184, 0.18)',
-            display: 'flex',
-            flexWrap: 'wrap',
-            gap: '18px',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            fontSize: '0.88rem'
-          }}
-        >
-          <div>
-            <span style={{ color: '#94a3b8', display: 'block', fontSize: '0.75rem', textTransform: 'uppercase' }}>
-              Verified Domain
-            </span>
-            <strong style={{ color: '#e2e8f0' }}>{scan.domain || scan.sender_domain}</strong>
-          </div>
-          <div>
-            <span style={{ color: '#94a3b8', display: 'block', fontSize: '0.75rem', textTransform: 'uppercase' }}>
-              Creation Date
-            </span>
-            <strong style={{ color: scan.domain_creation_date ? '#38bdf8' : '#94a3b8' }}>
-              {scan.domain_creation_date || 'Hidden / WHOIS Protected'}
-            </strong>
-          </div>
-          <div>
-            <span style={{ color: '#94a3b8', display: 'block', fontSize: '0.75rem', textTransform: 'uppercase' }}>
-              Domain Age
-            </span>
-            <strong style={{ color: typeof scan.domain_age_days === 'number' ? (scan.domain_age_days < 180 ? '#f59e0b' : '#34d399') : '#94a3b8' }}>
-              {typeof scan.domain_age_days === 'number'
-                ? `${scan.domain_age_days.toLocaleString()} days (${(scan.domain_age_days / 365).toFixed(1)} yrs)`
-                : 'Not publicly listed'}
-            </strong>
-          </div>
-        </div>
-      )}
-
-      <div className="explanation-block">
-        <h4>
-          {scan.red_flags?.length ? <AlertTriangle size={16} /> : <ShieldCheck size={16} color="#34d399" />}
-          Explainable Threat Analysis
-        </h4>
-
-        {scan.red_flags?.length ? (
-          <div className="explanation-list">
-            {scan.red_flags.map((flag, index) => {
-              const detail = explainFlag(flag)
-              return (
-                <div className="explanation-item" key={index}>
-                  <div className="explanation-title">
-                    <span className="indicator-number">{index + 1}</span>
-                    <strong>{detail.title}</strong>
-                    <span className="indicator-status">Detected</span>
-                  </div>
-                  <p>{detail.explanation}</p>
-                  <div className="explanation-detail">
-                    <strong>Why is this risky?</strong>
-                    <p>{detail.risk}</p>
-                  </div>
-                  <div className="recommendation-detail">
-                    <strong>Recommended action</strong>
-                    <p>{detail.action}</p>
-                  </div>
-                </div>
-              )
-            })}
-          </div>
-        ) : (
-          <div style={{ padding: '12px 14px', borderRadius: '10px', background: 'rgba(16, 185, 129, 0.08)', border: '1px solid rgba(16, 185, 129, 0.25)', color: '#a7f3d0', fontSize: '0.9rem' }}>
-            <strong>No suspicious indicators detected.</strong> Domain structure, transport security, and content signals passed ThreatLens safety checks.
+            className="domain-intel-box"
+            style={{
+              marginTop: '14px',
+              marginBottom: '14px',
+              padding: '12px 16px',
+              borderRadius: '10px',
+              background: 'rgba(15, 23, 42, 0.65)',
+              border: '1px solid rgba(148, 163, 184, 0.18)',
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: '18px',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              fontSize: '0.88rem'
+            }}
+          >
+            <div>
+              <span style={{ color: '#94a3b8', display: 'block', fontSize: '0.75rem', textTransform: 'uppercase' }}>
+                Verified Domain
+              </span>
+              <strong style={{ color: '#e2e8f0' }}>{scan.domain || scan.sender_domain}</strong>
+            </div>
+            <div>
+              <span style={{ color: '#94a3b8', display: 'block', fontSize: '0.75rem', textTransform: 'uppercase' }}>
+                Creation Date
+              </span>
+              <strong style={{ color: scan.domain_creation_date ? '#38bdf8' : '#94a3b8' }}>
+                {scan.domain_creation_date || 'Hidden / WHOIS Protected'}
+              </strong>
+            </div>
+            <div>
+              <span style={{ color: '#94a3b8', display: 'block', fontSize: '0.75rem', textTransform: 'uppercase' }}>
+                Domain Age
+              </span>
+              <strong style={{ color: typeof scan.domain_age_days === 'number' ? (scan.domain_age_days < 180 ? '#f59e0b' : '#34d399') : '#94a3b8' }}>
+                {typeof scan.domain_age_days === 'number'
+                  ? `${scan.domain_age_days.toLocaleString()} days (${(scan.domain_age_days / 365).toFixed(1)} yrs)`
+                  : 'Not publicly listed'}
+              </strong>
+            </div>
           </div>
         )}
-      </div>
 
-      <div className="risk-interpretation">
-        <h4>Risk Score Interpretation</h4>
-        <p>
-          {Number(scan.risk_score) >= 70
-            ? 'The model classifies this result as phishing. Treat it as potentially malicious.'
-            : Number(scan.risk_score) >= 40
-            ? 'The model classifies this result as suspicious. Additional verification is recommended.'
-            : 'The model classifies this result as legitimate. This does not guarantee safety.'}
-        </p>
-        <div className="threshold-list">
-          <span>0–39: Legitimate</span>
-          <span>40–69: Suspicious</span>
-          <span>70–100: Phishing</span>
+        <div className="explanation-block">
+          <h4>
+            {scan.red_flags?.length ? <AlertTriangle size={16} /> : <ShieldCheck size={16} color="#34d399" />}
+            Explainable Threat Analysis
+          </h4>
+
+          {scan.red_flags?.length ? (
+            <div className="explanation-list">
+              {scan.red_flags.map((flag, index) => {
+                const detail = explainFlag(flag)
+                return (
+                  <div className="explanation-item" key={index}>
+                    <div className="explanation-title">
+                      <span className="indicator-number">{index + 1}</span>
+                      <strong>{detail.title}</strong>
+                      <span className="indicator-status">Detected</span>
+                    </div>
+                    <p>{detail.explanation}</p>
+                    <div className="explanation-detail">
+                      <strong>Why is this risky?</strong>
+                      <p>{detail.risk}</p>
+                    </div>
+                    <div className="recommendation-detail">
+                      <strong>Recommended action</strong>
+                      <p>{detail.action}</p>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          ) : (
+            <div style={{ padding: '12px 14px', borderRadius: '10px', background: 'rgba(16, 185, 129, 0.08)', border: '1px solid rgba(16, 185, 129, 0.25)', color: '#a7f3d0', fontSize: '0.9rem' }}>
+              <strong>No suspicious indicators detected.</strong> Domain structure, transport security, and content signals passed ThreatLens safety checks.
+            </div>
+          )}
         </div>
+
+        <div className="risk-interpretation">
+          <h4>Risk Score Interpretation</h4>
+          <p>
+            {Number(scan.risk_score) >= 70
+              ? 'The model classifies this result as phishing. Treat it as potentially malicious.'
+              : Number(scan.risk_score) >= 40
+              ? 'The model classifies this result as suspicious. Additional verification is recommended.'
+              : 'The model classifies this result as legitimate. This does not guarantee safety.'}
+          </p>
+          <div className="threshold-list">
+            <span>0–39: Legitimate</span>
+            <span>40–69: Suspicious</span>
+            <span>70–100: Phishing</span>
+          </div>
+        </div>
+
+        <div className="finding-actions no-print">
+          <button
+            className="button secondary"
+            onClick={() => {
+              if (!user) {
+                setAuthPrompt('Sign in or create an account to export and print official PDF reports.')
+                return
+              }
+              window.print()
+            }}
+          >
+            <FileText size={16} /> Export PDF Report
+          </button>
+
+          {isThreat && (
+            <button
+              type="button"
+              className={`button ${reportState.data ? 'reported-btn' : 'report-danger'}`}
+              disabled={reportState.loading || Boolean(reportState.data)}
+              onClick={() => handleReportPhishing(record, scan, channelKey, isStandaloneReport)}
+            >
+              {reportState.loading ? (
+                <><LoaderCircle className="spin" size={16} /> Reporting to Admin...</>
+              ) : reportState.data ? (
+                <><CheckCircle2 size={16} /> Reported to Admin</>
+              ) : (
+                <><Flag size={16} /> Report Phishing</>
+              )}
+            </button>
+          )}
+        </div>
+
+        {isThreat && reportState.error && (
+          <div className="error-message no-print" style={{ marginTop: '12px', marginBottom: 0 }}>
+            <AlertTriangle size={16} /> {reportState.error}
+          </div>
+        )}
+
+        {isThreat && reportState.data && (
+          <div className="report-confirmation no-print">
+            <div className="report-confirmation-header">
+              <CheckCircle2 size={18} color="#34d399" />
+              <div>
+                <strong>Reported to Admin · {reportState.data.report_code}</strong>
+                <span>
+                  Automatically sent {verdict.toUpperCase()} scan details, Explainable AI analysis, and attached PDF scan report ({reportState.data.pdf_filename})
+                  {reportState.data.reporter_email ? ` from ${reportState.data.reporter_email}` : ''}.
+                </span>
+              </div>
+            </div>
+            <div className="report-confirmation-meta">
+              <span>{reportState.data.email_delivery_status || 'Saved to Admin Dashboard'}</span>
+              <button
+                type="button"
+                className="button secondary small-button"
+                onClick={() => downloadSentPdf(reportState.data.id, reportState.data.report_code, reportState.data.pdf_filename)}
+              >
+                <Download size={14} /> Download Sent PDF
+              </button>
+            </div>
+          </div>
+        )}
+
+        <p className="disclaimer">
+          This result is an automated model assessment, not a guarantee that the content is safe or malicious.
+        </p>
       </div>
-
-      <button
-        className="button secondary no-print"
-        onClick={() => {
-          if (!user) {
-            setAuthPrompt('Sign in or create an account to export and print official PDF reports.')
-            return
-          }
-          window.print()
-        }}
-      >
-        <FileText size={16} /> Export PDF Report
-      </button>
-
-      <p className="disclaimer">
-        This result is an automated model assessment, not a guarantee that the content is safe or malicious.
-      </p>
-    </div>
-  )
+    )
+  }
 
   const renderResult = (record, isStandaloneReport = false) => {
     if (!record) return null
@@ -636,8 +895,8 @@ function App() {
           </div>
         )}
         <div className="finding-grid">
-          {record.result.email && renderFinding(record.result.email, 'Email')}
-          {record.result.url && renderFinding(record.result.url, 'URL')}
+          {record.result.email && renderFinding(record.result.email, 'Email', record, isStandaloneReport)}
+          {record.result.url && renderFinding(record.result.url, 'URL', record, isStandaloneReport)}
         </div>
       </section>
     )
@@ -904,6 +1163,252 @@ function App() {
     </>
   )
 
+  const renderAdminReports = () => {
+    const pendingCount = adminReports.filter(r => r.status === 'pending').length
+    const confirmedCount = adminReports.filter(r => r.status === 'confirmed').length
+    const dismissedCount = adminReports.filter(r => r.status === 'dismissed').length
+
+    return (
+      <>
+        <div className="welcome-row">
+          <div>
+            <span className="eyebrow">ADMIN SECURITY OPERATIONS</span>
+            <h1>{selectedAdminReport ? `Incident ${selectedAdminReport.report_code}` : 'Reported Phishing Threats'}</h1>
+            <p className="muted">
+              {selectedAdminReport
+                ? 'Inspect user-submitted phishing/suspicious threat details, automatic telemetry, and attached PDF report.'
+                : 'Review phishing and suspicious threats escalated by users along with their attached PDF scan reports.'}
+            </p>
+          </div>
+          <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+            {selectedAdminReport ? (
+              <button
+                className="button secondary small-button"
+                onClick={() => { setSelectedAdminReport(null); setAdminReviewMsg('') }}
+              >
+                <ArrowLeft size={15} /> All Reported Threats
+              </button>
+            ) : (
+              <button
+                className="button secondary small-button"
+                onClick={() => fetchAdminReports(token)}
+                disabled={adminReportsLoading}
+              >
+                {adminReportsLoading ? <LoaderCircle className="spin" size={15} /> : <Activity size={15} />} Refresh
+              </button>
+            )}
+          </div>
+        </div>
+
+        {selectedAdminReport ? (
+          <div className="panel" style={{ display: 'grid', gap: '18px' }}>
+            <div className="finding-heading">
+              <div>
+                <span className="eyebrow">
+                  {selectedAdminReport.target_type?.toUpperCase()} · {selectedAdminReport.reported_channel?.toUpperCase()}
+                </span>
+                <h3>{selectedAdminReport.report_code}</h3>
+                <p className="muted">
+                  Reported by <strong>{selectedAdminReport.reporter_username}</strong>
+                  {selectedAdminReport.reporter_email ? ` (${selectedAdminReport.reporter_email})` : ''} · {formatDate(selectedAdminReport.created_at)}
+                </p>
+              </div>
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                <span className={`status-pill ${riskColor(selectedAdminReport.verdict)}`}>
+                  {selectedAdminReport.verdict} ({Number(selectedAdminReport.risk_score ?? 0).toFixed(1)}/100)
+                </span>
+                <button
+                  type="button"
+                  className="button primary small-button"
+                  onClick={() => downloadSentPdf(selectedAdminReport.id, selectedAdminReport.report_code, selectedAdminReport.pdf_filename)}
+                >
+                  <Download size={15} /> Download Attached PDF
+                </button>
+              </div>
+            </div>
+
+            {selectedAdminReport.scanned_url && (
+              <div className="input-preview" style={{ marginBottom: 0 }}>
+                <strong><Globe size={15} /> Reported URL</strong>
+                <p className="url-preview">{selectedAdminReport.scanned_url}</p>
+              </div>
+            )}
+
+            {selectedAdminReport.email_content && (
+              <div className="input-preview" style={{ marginBottom: 0 }}>
+                <strong><Mail size={15} /> Reported Email / Message Content</strong>
+                <p>{selectedAdminReport.email_content}</p>
+              </div>
+            )}
+
+            {(selectedAdminReport.domain || selectedAdminReport.domain_creation_date) && (
+              <div className="input-preview" style={{ marginBottom: 0 }}>
+                <strong><Shield size={15} /> Domain Intelligence</strong>
+                <p>
+                  Domain: {selectedAdminReport.domain || 'N/A'} · Creation Date: {selectedAdminReport.domain_creation_date || 'WHOIS Protected'}
+                  {typeof selectedAdminReport.domain_age_days === 'number' ? ` · Age: ${selectedAdminReport.domain_age_days} days` : ''}
+                </p>
+              </div>
+            )}
+
+            <div>
+              <h4>Explainable Threat Indicators ({(selectedAdminReport.explanations || []).length})</h4>
+              {(selectedAdminReport.explanations || []).length ? (
+                <div className="explanation-list">
+                  {selectedAdminReport.explanations.map((exp, idx) => (
+                    <div className="explanation-item" key={idx}>
+                      <div className="explanation-title">
+                        <span className="indicator-number">{idx + 1}</span>
+                        <strong>{exp.title}</strong>
+                      </div>
+                      <p>{exp.explanation}</p>
+                      <div className="explanation-detail">
+                        <strong>Why is this risky?</strong>
+                        <p>{exp.risk}</p>
+                      </div>
+                      <div className="recommendation-detail">
+                        <strong>Recommended action</strong>
+                        <p>{exp.action}</p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="muted">No itemized indicators attached; flagged by model risk threshold.</p>
+              )}
+            </div>
+
+            <div className="input-preview" style={{ marginBottom: 0 }}>
+              <strong><Activity size={15} /> Automatic Telemetry &amp; Delivery</strong>
+              <p>
+                Client IP: {selectedAdminReport.metadata?.client_ip || 'N/A'} | Timezone: {selectedAdminReport.metadata?.timezone || 'N/A'} | Source: {selectedAdminReport.metadata?.reported_from || 'Web App'}
+                {'\n'}Email Notification: {selectedAdminReport.email_delivery_status || 'Saved to Admin Dashboard'}
+              </p>
+            </div>
+
+            <div className="admin-review-box">
+              <h4>Admin Triage &amp; Notes</h4>
+              <div className="admin-review-controls">
+                <label className="form-field" style={{ marginBottom: 0 }}>
+                  <span>Status</span>
+                  <select
+                    className="admin-select"
+                    value={adminReviewStatus}
+                    onChange={e => setAdminReviewStatus(e.target.value)}
+                  >
+                    <option value="pending">Pending Review</option>
+                    <option value="investigating">Under Investigation</option>
+                    <option value="confirmed">Confirmed Phishing</option>
+                    <option value="dismissed">Dismissed / False Positive</option>
+                  </select>
+                </label>
+                <label className="form-field" style={{ marginBottom: 0 }}>
+                  <span>Admin Notes</span>
+                  <textarea
+                    rows={3}
+                    value={adminReviewNotes}
+                    onChange={e => setAdminReviewNotes(e.target.value)}
+                    placeholder="Add triage notes or remediation actions..."
+                  />
+                </label>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="button primary"
+                    disabled={adminReviewSaving}
+                    onClick={() => handleSaveAdminReview(selectedAdminReport.id)}
+                  >
+                    {adminReviewSaving ? 'Saving...' : 'Save Review'}
+                  </button>
+                  {adminReviewMsg && <span style={{ fontSize: '0.85rem', color: '#34d399' }}>{adminReviewMsg}</span>}
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="stats-grid">
+              <StatCard icon={Flag} title="Total Reports" value={adminReports.length} note="Escalated by users" tone="blue" />
+              <StatCard icon={Clock3} title="Pending Review" value={pendingCount} note="Awaiting admin triage" tone="amber" />
+              <StatCard icon={ShieldAlert} title="Confirmed Phishing" value={confirmedCount} note="Verified malicious" tone="red" />
+              <StatCard icon={ShieldCheck} title="Dismissed" value={dismissedCount} note="False positives" tone="green" />
+            </div>
+
+            <div className="panel recent-panel">
+              {adminReports.length ? (
+                <div className="table-scroll">
+                  <table className="history-table">
+                    <thead>
+                      <tr>
+                        <th>REPORT ID</th>
+                        <th>TARGET</th>
+                        <th>VERDICT</th>
+                        <th>REPORTER</th>
+                        <th>STATUS</th>
+                        <th>PDF REPORT</th>
+                        <th />
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {adminReports.map(rep => {
+                        const preview = rep.scanned_url || rep.email_content || rep.target_type
+                        return (
+                          <tr key={rep.id}>
+                            <td><strong>{rep.report_code}</strong></td>
+                            <td style={{ maxWidth: '240px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {preview}
+                            </td>
+                            <td>
+                              <span className={`status-pill ${riskColor(rep.verdict)}`}>
+                                {rep.verdict} ({Number(rep.risk_score ?? 0).toFixed(0)})
+                              </span>
+                            </td>
+                            <td>{rep.reporter_email ? `${rep.reporter_username} (${rep.reporter_email})` : rep.reporter_username}</td>
+                            <td style={{ textTransform: 'capitalize' }}>{rep.status}</td>
+                            <td>
+                              <button
+                                type="button"
+                                className="button secondary small-button"
+                                onClick={() => downloadSentPdf(rep.id, rep.report_code, rep.pdf_filename)}
+                              >
+                                <Download size={13} /> PDF
+                              </button>
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                className="icon-button"
+                                aria-label="Inspect report"
+                                onClick={() => {
+                                  setSelectedAdminReport(rep)
+                                  setAdminReviewStatus(rep.status || 'pending')
+                                  setAdminReviewNotes(rep.admin_notes || '')
+                                  setAdminReviewMsg('')
+                                }}
+                              >
+                                <ArrowUpRight size={17} />
+                              </button>
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <EmptyState
+                  icon={Flag}
+                  title="No phishing reports yet"
+                  text="When users click Report Phishing on a phishing or suspicious scan, the incident and PDF report will appear here."
+                />
+              )}
+            </div>
+          </>
+        )}
+      </>
+    )
+  }
+
   const renderAbout = () => (
     <>
       <div className="welcome-row">
@@ -1121,6 +1626,7 @@ function App() {
           {page === 'Scanner' && renderScanner()}
           {page === 'Scan History' && renderHistory()}
           {page === 'Reports' && renderReports()}
+          {page === 'Admin Reports' && isAdmin && renderAdminReports()}
           {page === 'About Project' && renderAbout()}
 
           <footer className="app-footer" style={{ flexWrap: 'wrap', gap: '12px' }}>
@@ -1185,6 +1691,74 @@ function App() {
           )
         })}
       </nav>
+
+      {guestReportModal && (
+        <div className="modal-backdrop" onClick={() => setGuestReportModal(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()} style={{ textAlign: 'left', maxWidth: '450px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <div className="modal-icon" style={{ margin: 0, width: 40, height: 40, background: 'rgba(239, 68, 68, 0.16)', color: '#f87171' }}>
+                  <Flag size={20} />
+                </div>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: '18px' }}>Report Phishing as Guest</h3>
+                  <span className="muted" style={{ fontSize: '11px' }}>Email required for guest threat reports</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGuestReportModal(null)}
+                style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}
+                aria-label="Close modal"
+              >
+                <X size={19} />
+              </button>
+            </div>
+
+            <p style={{ margin: '8px 0 16px', fontSize: '13px' }}>
+              Enter your email address below. The scan details, Explainable AI indicators, and generated PDF scan report will be sent automatically to the Admin.
+            </p>
+
+            <form onSubmit={handleGuestReportSubmit} noValidate>
+              <label className="form-field" style={{ marginBottom: '14px' }}>
+                <span>Your Email Address</span>
+                <input
+                  type="email"
+                  value={guestReportEmail}
+                  onChange={e => { setGuestReportError(''); setGuestReportEmail(e.target.value) }}
+                  placeholder="you@example.com"
+                  autoFocus
+                />
+              </label>
+
+              {guestReportError && (
+                <div className="error-message" style={{ marginBottom: '14px' }}>
+                  <AlertTriangle size={15} /> {guestReportError}
+                </div>
+              )}
+
+              <div className="modal-actions" style={{ marginBottom: 0 }}>
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={() => setGuestReportModal(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="button report-danger"
+                  disabled={Boolean(reportStates[`${guestReportModal.record.id}:${guestReportModal.channelKey}`]?.loading)}
+                >
+                  {reportStates[`${guestReportModal.record.id}:${guestReportModal.channelKey}`]?.loading
+                    ? <><LoaderCircle className="spin" size={16} /> Sending...</>
+                    : <><Flag size={16} /> Submit Report</>}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {authPrompt && (
         <div className="modal-backdrop" onClick={() => setAuthPrompt('')}>

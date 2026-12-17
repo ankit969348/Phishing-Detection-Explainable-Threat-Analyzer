@@ -1127,3 +1127,101 @@ p { line-height: 1.6; }
     display: flex !important;
   }
 }
+
+/* ===== Report Phishing Button & Admin Review Styles ===== */
+.finding-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-top: 16px;
+}
+
+.button.report-danger {
+  color: #fff;
+  background: linear-gradient(135deg, #dc2626, #b91c1c);
+  border-color: #ef4444;
+  box-shadow: 0 4px 14px rgba(220, 38, 38, 0.28);
+}
+
+.button.report-danger:hover {
+  background: linear-gradient(135deg, #ef4444, #dc2626);
+  transform: translateY(-1px);
+}
+
+.button.reported-btn {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.45);
+  opacity: 0.95;
+}
+
+.report-confirmation {
+  margin-top: 14px;
+  padding: 13px 15px;
+  border-radius: 10px;
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  display: grid;
+  gap: 10px;
+}
+
+.report-confirmation-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.report-confirmation-header strong {
+  display: block;
+  font-size: 12px;
+  color: #a7f3d0;
+  margin-bottom: 3px;
+}
+
+.report-confirmation-header span {
+  display: block;
+  font-size: 11px;
+  color: #cbd5e1;
+  line-height: 1.5;
+}
+
+.report-confirmation-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.admin-review-box {
+  padding: 16px;
+  border-radius: 10px;
+  background: #0c1725;
+  border: 1px solid var(--border);
+}
+
+.admin-review-controls {
+  display: grid;
+  gap: 14px;
+}
+
+.admin-select {
+  width: 100%;
+  max-width: 300px;
+  background: #111c2b;
+  border: 1px solid #30435b;
+  border-radius: 8px;
+  color: #e8f0fa;
+  padding: 10px 12px;
+  font-size: 12px;
+  outline: none;
+}
+
+.admin-select:focus {
+  border-color: #4d9bfa;
+}
