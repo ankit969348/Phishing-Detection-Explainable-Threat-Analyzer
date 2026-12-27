@@ -1,7 +1,6 @@
 # Phishing Detection & Explainable Threat Analyzer (ThreatLens)
-
-[[!Live Dashboard](https://img.shields.io/badge/Live%20App-Vercel-000000?style=flat-square&logo=vercel)](https://phishing-detection-explainable-thre.vercel.app)
-[[ Live API](https://img.shields.io/badge/Backend%20API-Render-46E3B7?style=flat-square&logo=render)](https://threatlens-backend-fzz3.onrender.com/api)
+[Live] 
+(https://phishing-detection-explainable-thre.vercel.app)
 [[!Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [[!Django](https://img.shields.io/badge/Django-REST%20API-092E20?style=flat-square&logo=django)](https://www.djangoproject.com/)
 [[!React](https://img.shields.io/badge/React-Vite%20Dashboard-61DAFB?style=flat-square&logo=react&logoColor=black)](https://react.dev/)
