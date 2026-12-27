@@ -12,8 +12,6 @@ The project combines a **Django REST API** backend (hosted on **Render**) with a
 - **Project Status:**
 Live Production Deployment & Educational Cybersecurity Reference
 - **Live Web Application:** https://phishing-detection-explainable-thre.vercel.app
-- **Live Backend API:** https://threatlens-backend-fzz3.onrender.com/api
-
 ---
 
 ## Key Features
